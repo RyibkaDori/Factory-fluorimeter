@@ -1,0 +1,805 @@
+
+#include <Wire.h>
+#include <Adafruit_AS7341.h>
+#include <LiquidCrystal_I2C.h>
+#include <math.h>
+
+// ==========================================
+//                   PINS
+// ==========================================
+
+#define LED_PIN 3
+#define START_BUTTON 2
+#define ZERO_BUTTON 4
+#define BACK_BUTTON 6
+
+// ==========================================
+//                  DEVICES
+// ==========================================
+
+Adafruit_AS7341 sensor;
+LiquidCrystal_I2C lcd(0x27, 20, 4);
+
+// ==========================================
+//             CALIBRATION DATA
+//             FLUORESCEIN WITH FILTER
+// ==========================================
+
+const byte CAL_POINTS = 3;
+
+// Concentrations in mol/L
+
+const float CAL_C[CAL_POINTS] = {
+  0.00197770,
+  0.00098885,
+  0.00019777
+};
+
+// Experimental raw intensities F4 + F5
+
+float CAL_I[CAL_POINTS] = {
+  2333.0667,
+  3035.2000,
+  4589.8000
+};
+
+// ==========================================
+//                 SETTINGS
+// ==========================================
+
+const int NUM_READINGS = 5;
+
+const float ZERO_TOLERANCE = 2.0;
+
+float backgroundF4 = 0;
+float backgroundF5 = 0;
+
+bool zeroCalibrated = false;
+bool showingResult = false;
+
+// ==========================================
+//                  SMILEY
+// ==========================================
+
+byte smiley[8] = {
+  B00000,
+  B01010,
+  B01010,
+  B00000,
+  B10001,
+  B01110,
+  B00000,
+  B00000
+};
+
+// ==========================================
+//               MEASUREMENT
+// ==========================================
+
+struct Measurement {
+
+  float f4;
+  float f5;
+
+  float rawTotal;
+  float intensity;
+  float concentration;
+
+  bool blank;
+  bool extrapolated;
+  bool valid;
+};
+
+Measurement lastResult = {};
+
+// ==========================================
+//                  BUTTONS
+// ==========================================
+
+bool buttonPressed(byte pin) {
+
+  if (digitalRead(pin) == HIGH) {
+
+    delay(40);
+
+    if (digitalRead(pin) == HIGH) {
+
+      while (digitalRead(pin) == HIGH) {
+        delay(10);
+      }
+
+      delay(40);
+
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// ==========================================
+//                 MAIN MENU
+// ==========================================
+
+void showHome() {
+
+  showingResult = false;
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.write(byte(0));
+  lcd.print(F(" FLUORIMETER"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("START - Measure"));
+
+  lcd.setCursor(0, 2);
+
+  if (zeroCalibrated) {
+    lcd.print(F("ZERO  - Ready"));
+  } else {
+    lcd.print(F("ZERO  - Calibrate"));
+  }
+
+  lcd.setCursor(0, 3);
+  lcd.print(F("BACK  - Last result"));
+}
+
+// ==========================================
+//                ERROR SCREEN
+// ==========================================
+
+void showError(const char* message) {
+
+  digitalWrite(LED_PIN, LOW);
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(F("ERROR"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(message);
+
+  Serial.print(F("ERROR: "));
+  Serial.println(message);
+
+  delay(2000);
+
+  showHome();
+}
+
+// ==========================================
+//               SENSOR READING
+// ==========================================
+
+bool takeReading(float &f4, float &f5) {
+
+  float sumF4 = 0;
+  float sumF5 = 0;
+
+  digitalWrite(LED_PIN, HIGH);
+
+  delay(100);
+
+  for (int i = 0; i < NUM_READINGS; i++) {
+
+    if (!sensor.readAllChannels()) {
+
+      digitalWrite(LED_PIN, LOW);
+
+      return false;
+    }
+
+    uint16_t valueF4 =
+      sensor.getChannel(
+        AS7341_CHANNEL_515nm_F4
+      );
+
+    uint16_t valueF5 =
+      sensor.getChannel(
+        AS7341_CHANNEL_555nm_F5
+      );
+
+    // Check ADC full-scale clipping
+
+    if (valueF4 == 65535 ||
+        valueF5 == 65535) {
+
+      digitalWrite(LED_PIN, LOW);
+
+      Serial.println(F("ADC SATURATION"));
+
+      return false;
+    }
+
+    sumF4 += valueF4;
+    sumF5 += valueF5;
+
+    delay(100);
+  }
+
+  digitalWrite(LED_PIN, LOW);
+
+  f4 = sumF4 / NUM_READINGS;
+  f5 = sumF5 / NUM_READINGS;
+
+  return true;
+}
+
+// ==========================================
+//          CONCENTRATION CALCULATION
+//          NO RANGE RESTRICTIONS
+// ==========================================
+
+float calculateConcentration(
+  float rawTotal,
+  bool &extrapolated
+) {
+
+  extrapolated = false;
+
+  // Detect extrapolation without
+  // rejecting the measurement
+
+  if (rawTotal < CAL_I[0] ||
+      rawTotal > CAL_I[2]) {
+
+    extrapolated = true;
+  }
+
+  // Select interpolation interval
+
+  byte i;
+
+  if (rawTotal <= CAL_I[1]) {
+
+    i = 0;
+
+  } else {
+
+    i = 1;
+  }
+
+  // Piecewise linear interpolation
+  // or unlimited extrapolation
+
+  float concentration =
+    CAL_C[i] +
+
+    (rawTotal - CAL_I[i]) *
+
+    (CAL_C[i + 1] - CAL_C[i]) /
+
+    (CAL_I[i + 1] - CAL_I[i]);
+
+  // Negative concentrations are NOT
+  // replaced with zero.
+
+  return concentration;
+}
+
+// ==========================================
+//             ZERO CALIBRATION
+// ==========================================
+
+void calibrateZero() {
+
+  float f4, f5;
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(F("ZERO CALIBRATION"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("Measuring water..."));
+
+  if (!takeReading(f4, f5)) {
+
+    showError("Check sensor");
+
+    return;
+  }
+
+  // Save water background
+
+  backgroundF4 = f4;
+  backgroundF5 = f5;
+
+  zeroCalibrated = true;
+
+  // LCD output
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(F("CALIBRATION OK"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("F4: "));
+  lcd.print(backgroundF4, 2);
+
+  lcd.setCursor(0, 2);
+  lcd.print(F("F5: "));
+  lcd.print(backgroundF5, 2);
+
+  lcd.setCursor(0, 3);
+  lcd.print(F("BG: "));
+  lcd.print(backgroundF4 + backgroundF5, 2);
+
+  // Serial Monitor output
+
+  Serial.println(F("--------------------"));
+  Serial.println(F("ZERO CALIBRATION OK"));
+
+  Serial.print(F("Background F4: "));
+  Serial.println(backgroundF4, 2);
+
+  Serial.print(F("Background F5: "));
+  Serial.println(backgroundF5, 2);
+
+  Serial.print(F("Background total: "));
+  Serial.println(backgroundF4 + backgroundF5, 2);
+
+  Serial.println(F("--------------------"));
+
+  delay(2000);
+
+  showHome();
+}
+
+// ==========================================
+//               RESULT SCREEN
+// ==========================================
+
+void showResult() {
+
+  if (!lastResult.valid) {
+
+    lcd.clear();
+
+    lcd.setCursor(0, 1);
+    lcd.print(F("No saved result"));
+
+    delay(1500);
+
+    showHome();
+
+    return;
+  }
+
+  lcd.clear();
+
+  // First line: concentration
+
+  lcd.setCursor(0, 0);
+
+  if (lastResult.blank) {
+
+    lcd.print(F("C~"));
+
+  } else if (lastResult.extrapolated) {
+
+    lcd.print(F("C*"));
+
+  } else {
+
+    lcd.print(F("C="));
+  }
+
+  lcd.print(lastResult.concentration, 8);
+
+  lcd.print(F(" mol/L"));
+
+  // Second line: F4
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("F4: "));
+  lcd.print(lastResult.f4, 2);
+
+  // Third line: F5
+
+  lcd.setCursor(0, 2);
+  lcd.print(F("F5: "));
+  lcd.print(lastResult.f5, 2);
+
+  // Fourth line: corrected intensity
+
+  lcd.setCursor(0, 3);
+  lcd.print(F("I: "));
+  lcd.print(lastResult.intensity, 2);
+
+  showingResult = true;
+}
+
+// ==========================================
+//               SERIAL OUTPUT
+// ==========================================
+
+void printResult() {
+
+  Serial.println(F("--------------------"));
+
+  Serial.print(F("F4: "));
+  Serial.println(lastResult.f4, 2);
+
+  Serial.print(F("F5: "));
+  Serial.println(lastResult.f5, 2);
+
+  Serial.print(F("Raw total: "));
+  Serial.println(lastResult.rawTotal, 2);
+
+  Serial.print(F("Background: "));
+  Serial.println(backgroundF4 + backgroundF5, 2);
+
+  Serial.print(F("Corrected I: "));
+  Serial.println(lastResult.intensity, 2);
+
+  Serial.print(F("Concentration: "));
+  Serial.print(lastResult.concentration, 8);
+  Serial.println(F(" mol/L"));
+
+  Serial.print(F("Concentration: "));
+
+  Serial.print(
+    lastResult.concentration * 1000000.0,
+    3
+  );
+
+  Serial.println(F(" umol/L"));
+
+  if (lastResult.blank) {
+
+    Serial.println(
+      F("Signal close to water background")
+    );
+
+  } else if (lastResult.extrapolated) {
+
+    Serial.println(
+      F("WARNING: Extrapolated concentration")
+    );
+  }
+
+  // Negative estimates are displayed
+  // without any modification.
+
+  if (lastResult.concentration < 0) {
+
+    Serial.println(
+      F("WARNING: Negative model estimate")
+    );
+  }
+
+  Serial.println(F("--------------------"));
+}
+
+// ==========================================
+//             SAMPLE MEASUREMENT
+// ==========================================
+
+void measureSample() {
+
+  if (!zeroCalibrated) {
+
+    showError("Press ZERO first");
+
+    return;
+  }
+
+  float f4, f5;
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(F("MEASUREMENT"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("Measuring..."));
+
+  if (!takeReading(f4, f5)) {
+
+    showError("Check sensor");
+
+    return;
+  }
+
+  Measurement result = {};
+
+  result.f4 = f4;
+  result.f5 = f5;
+
+  // Raw total intensity
+
+  result.rawTotal = f4 + f5;
+
+  // Background-corrected intensity
+
+  result.intensity =
+    result.rawTotal -
+    backgroundF4 -
+    backgroundF5;
+
+  // Detect water / blank
+
+  result.blank =
+
+    fabs(f4 - backgroundF4)
+      <= ZERO_TOLERANCE &&
+
+    fabs(f5 - backgroundF5)
+      <= ZERO_TOLERANCE;
+
+  // Calculate concentration
+
+  if (result.blank) {
+
+    result.concentration = 0;
+
+    result.extrapolated = false;
+
+  } else {
+
+    result.concentration =
+      calculateConcentration(
+        result.rawTotal,
+        result.extrapolated
+      );
+  }
+
+  // No clipping of negative concentration
+
+  result.valid = true;
+
+  // Save last result
+
+  lastResult = result;
+
+  printResult();
+
+  showResult();
+}
+
+// ==========================================
+//             CALIBRATION TABLE
+// ==========================================
+
+void printCalibration() {
+
+  Serial.println(F("===================="));
+  Serial.println(F("CALIBRATION TABLE"));
+
+  for (byte i = 0; i < CAL_POINTS; i++) {
+
+    Serial.print(F("Solution "));
+    Serial.print(i + 1);
+
+    Serial.print(F(": C="));
+    Serial.print(CAL_C[i], 8);
+
+    Serial.print(F(" mol/L, Raw I="));
+    Serial.println(CAL_I[i], 2);
+  }
+
+  Serial.println(F("===================="));
+}
+
+// ==========================================
+//             UPDATE CALIBRATION
+// ==========================================
+
+void updateCalibration(byte index) {
+
+  if (index >= CAL_POINTS) {
+    return;
+  }
+
+  if (!zeroCalibrated) {
+
+    showError("Press ZERO first");
+
+    return;
+  }
+
+  float f4, f5;
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(F("STANDARD #"));
+  lcd.print(index + 1);
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("Measuring..."));
+
+  if (!takeReading(f4, f5)) {
+
+    showError("Check sensor");
+
+    return;
+  }
+
+  // Do not save water as a standard
+
+  if (fabs(f4 - backgroundF4)
+        <= ZERO_TOLERANCE &&
+
+      fabs(f5 - backgroundF5)
+        <= ZERO_TOLERANCE) {
+
+    showError("Blank detected");
+
+    return;
+  }
+
+  float newIntensity = f4 + f5;
+
+  // Preserve calibration order
+  // and avoid division by zero
+
+  float oldIntensity = CAL_I[index];
+
+  CAL_I[index] = newIntensity;
+
+  if (!(CAL_I[0] < CAL_I[1] &&
+        CAL_I[1] < CAL_I[2])) {
+
+    CAL_I[index] = oldIntensity;
+
+    Serial.println(
+      F("Invalid standard. Old value restored.")
+    );
+
+    showError("Wrong standard");
+
+    return;
+  }
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(F("STANDARD SAVED"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("C: "));
+  lcd.print(CAL_C[index], 8);
+
+  lcd.setCursor(0, 2);
+  lcd.print(F("Raw I: "));
+  lcd.print(CAL_I[index], 2);
+
+  printCalibration();
+
+  delay(2500);
+
+  showHome();
+}
+
+// ==========================================
+//                   SETUP
+// ==========================================
+
+void setup() {
+
+  pinMode(LED_PIN, OUTPUT);
+
+  pinMode(START_BUTTON, INPUT);
+  pinMode(ZERO_BUTTON, INPUT);
+  pinMode(BACK_BUTTON, INPUT);
+
+  digitalWrite(LED_PIN, LOW);
+
+  Serial.begin(9600);
+
+  Wire.begin();
+
+  lcd.init();
+  lcd.backlight();
+  lcd.createChar(0, smiley);
+
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.write(byte(0));
+  lcd.print(F(" FLUORIMETER"));
+
+  lcd.setCursor(0, 1);
+  lcd.print(F("Starting..."));
+
+  if (!sensor.begin()) {
+
+    lcd.clear();
+
+    lcd.setCursor(0, 0);
+    lcd.print(F("AS7341 not found"));
+
+    while (1) {
+      delay(100);
+    }
+  }
+
+  // Original sensor settings
+
+  sensor.setATIME(100);
+  sensor.setASTEP(999);
+  sensor.setGain(AS7341_GAIN_64X);
+
+  Serial.println(F("FLUORIMETER READY"));
+
+  Serial.println(F("Fluorescein with filter"));
+  Serial.println(F("Extrapolation enabled"));
+  Serial.println(F("Negative estimates allowed"));
+
+  Serial.println(F("1 - Calibrate solution 1"));
+  Serial.println(F("2 - Calibrate solution 2"));
+  Serial.println(F("3 - Calibrate solution 3"));
+  Serial.println(F("P - Print calibration"));
+
+  printCalibration();
+
+  delay(1000);
+
+  showHome();
+}
+
+// ==========================================
+//                    LOOP
+// ==========================================
+
+void loop() {
+
+  // START BUTTON
+
+  if (buttonPressed(START_BUTTON)) {
+
+    measureSample();
+  }
+
+  // ZERO BUTTON
+
+  if (buttonPressed(ZERO_BUTTON)) {
+
+    calibrateZero();
+  }
+
+  // BACK BUTTON
+
+  if (buttonPressed(BACK_BUTTON)) {
+
+    if (showingResult) {
+
+      showHome();
+
+    } else {
+
+      showResult();
+    }
+  }
+
+  // Serial calibration commands
+
+  if (Serial.available() > 0) {
+
+    char command = Serial.read();
+
+    if (command == '1') {
+
+      updateCalibration(0);
+
+    } else if (command == '2') {
+
+      updateCalibration(1);
+
+    } else if (command == '3') {
+
+      updateCalibration(2);
+
+    } else if (command == 'p' ||
+               command == 'P') {
+
+      printCalibration();
+    }
+  }
+}
